@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+id = "hairmesh"
+version = "0.1.0"
+name = "HairMesh"
+tagline = "Custom stroke and strip solver for hair mesh generation"
+maintainer = "YAZZ"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
