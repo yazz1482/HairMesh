@@ -1,8 +1,7 @@
-import json
 import math
 import bpy
 from bpy.types import ( Menu, Operator, PropertyGroup,)
-from mathutils import Vector
+from mathutils import Quaternion, Vector
 import bmesh
 import gpu
 from gpu_extras.presets import draw_circle_2d
@@ -24,6 +23,8 @@ def get_retopo_mesh(context):
 @dataclass
 class RetopoGuideSpline:
     points: list[Vector] = field(default_factory=list)
+    radii: list[float] = field(default_factory=list)
+    twists: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -34,6 +35,9 @@ class RetopoGuide:
 
 class RetopoGuidePoint(PropertyGroup):
     co: FloatVectorProperty(size=3, subtype='XYZ')
+    tilt: FloatProperty(default=0.0)
+    radius: FloatProperty(name="Radius", default=1.0, min=0.01, max=10.0)
+    twist: FloatProperty(name="Twist", default=0.0, subtype='ANGLE')
 
 
 class RetopoGuideSplineState(PropertyGroup):
@@ -65,15 +69,39 @@ def _resample_world_points(points, count):
     return _resample_polyline([Vector(p) for p in points], count)
 
 
-def store_strip_guide_state(settings, world_points, radius, along_count, across_cuts, snap_to_mesh, snap_distance, control_count=3):
-    """Store a simplified editable 3D centerline for a strip."""
-    settings.guide_source = "ADD_STRIP"
+def store_strip_guide_state(settings, world_points, radius, along_count, across_cuts, snap_to_mesh, snap_distance, control_count=3, resample=True, point_radii=None, point_twists=None):
+    """Store an editable 3D centerline for a strip."""
+    points = [Vector(p) for p in world_points]
+    sgp = getattr(settings, "strip_guide_points", None)
+    if not points:
+        if sgp is not None:
+            sgp.clear()
+        settings.guide_splines.clear()
+        settings.guide_source = "ADD_STRIP"
+        return
+    if resample:
+        ctrl_n = max(2, int(control_count))
+        points = _resample_world_points(points, ctrl_n)
+        point_radii = None
+        point_twists = None
+    # Store in both places for compatibility with existing code paths.
+    if sgp is not None:
+        sgp.clear()
     settings.guide_splines.clear()
-    state = settings.guide_splines.add()
-    control_points = _resample_world_points(world_points, control_count)
-    for point in control_points:
-        point_state = state.points.add()
-        point_state.co = tuple(point)
+    settings.guide_source = "ADD_STRIP"
+    spline_state = settings.guide_splines.add()
+    for i, p in enumerate(points):
+        radius_v = max(0.01, float(point_radii[i])) if point_radii and i < len(point_radii) else 1.0
+        twist_v = float(point_twists[i]) if point_twists and i < len(point_twists) else 0.0
+        if sgp is not None:
+            item = sgp.add()
+            item.co = p
+            item.radius = radius_v
+            item.twist = twist_v
+        sp = spline_state.points.add()
+        sp.co = p
+        sp.radius = radius_v
+        sp.twist = twist_v
     settings.strip_radius = radius
     settings.strip_along_count = along_count
     settings.strip_across_cuts = across_cuts
@@ -82,13 +110,25 @@ def store_strip_guide_state(settings, world_points, radius, along_count, across_
 
 
 def load_strip_guide_state(settings):
+    data = load_strip_guide_data(settings)
+    if data is None:
+        return None
+    return [p for p, _r, _t in data]
+
+
+def load_strip_guide_data(settings):
+    # Preferred: dedicated strip guide point collection.
+    sgp = getattr(settings, "strip_guide_points", None)
+    if sgp is not None and len(sgp) >= 2:
+        return [(Vector(p.co), float(getattr(p, "radius", 1.0)), float(getattr(p, "twist", 0.0))) for p in sgp]
+    # Back-compat: older guide_splines storage.
     if settings.guide_source != "ADD_STRIP" or not settings.guide_splines:
         return None
     spline = settings.guide_splines[0]
-    points = [Vector(p.co) for p in spline.points]
-    if len(points) < 2:
+    data = [(Vector(p.co), float(getattr(p, "radius", 1.0)), float(getattr(p, "twist", 0.0))) for p in spline.points]
+    if len(data) < 2:
         return None
-    return points
+    return data
 
 
 def store_created_verts(settings, obj_name, vert_indices):
@@ -130,9 +170,13 @@ def store_guide_state(settings, guide):
         return
     for spline in guide.splines:
         state = settings.guide_splines.add()
-        for point in spline.points:
+        radii = list(getattr(spline, "radii", []) or [])
+        twists = list(getattr(spline, "twists", []) or [])
+        for i, point in enumerate(spline.points):
             point_state = state.points.add()
             point_state.co = tuple(point)
+            point_state.radius = float(radii[i]) if i < len(radii) else 1.0
+            point_state.twist = float(twists[i]) if i < len(twists) else 0.0
 
 
 def load_guide_state(settings):
@@ -141,8 +185,10 @@ def load_guide_state(settings):
     guide = RetopoGuide(source=settings.guide_source or "ADD_STROKE")
     for spline_state in settings.guide_splines:
         points = [Vector(point_state.co) for point_state in spline_state.points]
+        radii = [float(getattr(point_state, "radius", 1.0)) for point_state in spline_state.points]
+        twists = [float(getattr(point_state, "twist", 0.0)) for point_state in spline_state.points]
         if len(points) >= 2:
-            guide.splines.append( RetopoGuideSpline(points=points))
+            guide.splines.append(RetopoGuideSpline(points=points, radii=radii, twists=twists))
     return guide if guide.splines else None
 
 
@@ -340,7 +386,29 @@ def build_surface_patch(rows):
     return SurfacePatch(vertices=vertices, faces=faces)
 
 
-def _build_single_stroke_rows(spline, sample_count, width, view_direction):
+def _sample_scalar_along_spline(spline, sample_count, values, default=1.0):
+    n = max(2, int(sample_count))
+    pts = spline.points
+    if not pts:
+        return [default] * n
+    if not values or len(values) != len(pts):
+        return [default] * n
+    # Use same arc-length sampling domain as sample_guide_spline.
+    samples = sample_guide_spline(spline, n)
+    if len(samples) < 2:
+        return [float(values[0])] * n
+    # Map by proportional index (good enough; points are already arc-length resampled).
+    out = []
+    for i in range(n):
+        t = i / max(1, n - 1)
+        src = t * (len(values) - 1)
+        j = min(int(src), len(values) - 2)
+        f = src - j
+        out.append(float(values[j]) * (1 - f) + float(values[j + 1]) * f)
+    return out
+
+
+def _build_single_stroke_rows(spline, sample_count, width, view_direction, point_radii=None, point_twists=None):
     """Build two outer boundary rows from a single 3D guide spline."""
     center_points = sample_guide_spline(spline, sample_count)
     if len(center_points) < 2:
@@ -352,6 +420,11 @@ def _build_single_stroke_rows(spline, sample_count, width, view_direction):
         view_dir = view_direction.normalized()
 
     half_width = max(EPSILON, width * 0.5)
+    radii = point_radii if point_radii and len(point_radii) == len(spline.points) else list(getattr(spline, "radii", []) or [])
+    twists = point_twists if point_twists and len(point_twists) == len(spline.points) else list(getattr(spline, "twists", []) or [])
+    sample_radii = _sample_scalar_along_spline(spline, len(center_points), radii, default=1.0)
+    sample_twists = _sample_scalar_along_spline(spline, len(center_points), twists, default=0.0)
+
     left_row = []
     right_row = []
 
@@ -369,13 +442,18 @@ def _build_single_stroke_rows(spline, sample_count, width, view_direction):
             else:
                 side.normalize()
 
-        left_row.append(point - side * half_width)
-        right_row.append(point + side * half_width)
+        twist = sample_twists[index] if index < len(sample_twists) else 0.0
+        if abs(twist) > EPSILON and tangent is not None:
+            side = (Quaternion(tangent.normalized(), twist) @ side).normalized()
+
+        hw = half_width * max(0.01, sample_radii[index] if index < len(sample_radii) else 1.0)
+        left_row.append(point - side * hw)
+        right_row.append(point + side * hw)
 
     return [left_row, right_row]
 
 
-def generate_surface(guide_analysis, settings, single_stroke_width=0.1, view_direction=None):
+def generate_surface(guide_analysis, settings, single_stroke_width=0.1, view_direction=None, point_radii=None, point_twists=None):
     """Generate a regular quad grid from 1 or more guide strokes."""
     if not guide_analysis.splines:
         return None
@@ -386,11 +464,16 @@ def generate_surface(guide_analysis, settings, single_stroke_width=0.1, view_dir
     sample_count = along_cuts + 2
 
     if len(guide_analysis.splines) == 1:
+        spline = guide_analysis.splines[0]
+        radii = point_radii if point_radii and len(point_radii) == len(spline.points) else (spline.radii if getattr(spline, "radii", None) else None)
+        twists = point_twists if point_twists and len(point_twists) == len(spline.points) else (spline.twists if getattr(spline, "twists", None) else None)
         base_rows = _build_single_stroke_rows(
-            guide_analysis.splines[0],
+            spline,
             sample_count,
             single_stroke_width,
             view_direction,
+            point_radii=radii,
+            point_twists=twists,
         )
     else:
         base_rows = [
@@ -644,32 +727,6 @@ def _retopo_strip_ray_cast(context, screen_position):
     return best_hit
 
 
-def _retopo_find_segment_under_mouse(context, world_points, mouse_x, mouse_y, max_dist=24.0):
-    region = context.region
-    rv3d = context.space_data.region_3d
-    if region is None or rv3d is None or len(world_points) < 2:
-        return -1
-    mouse = Vector((mouse_x, mouse_y))
-    best = -1
-    best_dist = max_dist
-    for i in range(len(world_points) - 1):
-        a = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i])
-        b = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i + 1])
-        if a is None or b is None:
-            continue
-        ab = Vector((b.x - a.x, b.y - a.y))
-        ab_len_sq = ab.length_squared
-        if ab_len_sq <= EPSILON:
-            continue
-        t = max(0.0, min(1.0, (mouse - Vector((a.x, a.y))).dot(ab) / ab_len_sq))
-        proj = Vector((a.x, a.y)) + ab * t
-        d = (mouse - proj).length
-        if d < best_dist:
-            best_dist = d
-            best = i
-    return best_hit
-
-
 def _retopo_snap_point_to_mesh(context, world_point, snap_distance=0.0):
     """Snap a 3D world-space point to the closest surface on visible reference meshes."""
     depsgraph = context.evaluated_depsgraph_get()
@@ -708,61 +765,41 @@ def _retopo_snap_point_to_mesh(context, world_point, snap_distance=0.0):
         return world_point
 
     if snap_distance != 0.0 and best_normal is not None:
-        return best
-
-
-def _retopo_find_segment_under_mouse(context, world_points, mouse_x, mouse_y, max_dist=24.0):
-    region = context.region
-    rv3d = context.space_data.region_3d
-    if region is None or rv3d is None or len(world_points) < 2:
-        return -1
-    mouse = Vector((mouse_x, mouse_y))
-    best = -1
-    best_dist = max_dist
-    for i in range(len(world_points) - 1):
-        a = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i])
-        b = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i + 1])
-        if a is None or b is None:
-            continue
-        ab = Vector((b.x - a.x, b.y - a.y))
-        ab_len_sq = ab.length_squared
-        if ab_len_sq <= EPSILON:
-            continue
-        t = max(0.0, min(1.0, (mouse - Vector((a.x, a.y))).dot(ab) / ab_len_sq))
-        proj = Vector((a.x, a.y)) + ab * t
-        d = (mouse - proj).length
-        if d < best_dist:
-            best_dist = d
-            best = i
-    return best_location + best_normal * snap_distance
-
-    return best
-
-
-def _retopo_find_segment_under_mouse(context, world_points, mouse_x, mouse_y, max_dist=24.0):
-    region = context.region
-    rv3d = context.space_data.region_3d
-    if region is None or rv3d is None or len(world_points) < 2:
-        return -1
-    mouse = Vector((mouse_x, mouse_y))
-    best = -1
-    best_dist = max_dist
-    for i in range(len(world_points) - 1):
-        a = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i])
-        b = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i + 1])
-        if a is None or b is None:
-            continue
-        ab = Vector((b.x - a.x, b.y - a.y))
-        ab_len_sq = ab.length_squared
-        if ab_len_sq <= EPSILON:
-            continue
-        t = max(0.0, min(1.0, (mouse - Vector((a.x, a.y))).dot(ab) / ab_len_sq))
-        proj = Vector((a.x, a.y)) + ab * t
-        d = (mouse - proj).length
-        if d < best_dist:
-            best_dist = d
-            best = i
+        return best_location + best_normal * snap_distance
     return best_location
+
+
+def _retopo_snap_normal_at_point(context, world_point):
+    """Return the closest reference mesh surface normal at world_point, or None."""
+    depsgraph = context.evaluated_depsgraph_get()
+    retopo_mesh = get_retopo_mesh(context)
+    best_distance = float("inf")
+    best_normal = None
+
+    for obj in context.visible_objects:
+        if obj == retopo_mesh or obj.type != "MESH":
+            continue
+        try:
+            evaluated = obj.evaluated_get(depsgraph)
+            inverse = evaluated.matrix_world.inverted()
+            hit, location, normal, _face_index = evaluated.closest_point_on_mesh(
+                inverse @ world_point, depsgraph=depsgraph,
+            )
+        except (AttributeError, RuntimeError, TypeError):
+            continue
+        if not hit:
+            continue
+        world_location = evaluated.matrix_world @ location
+        distance = (world_location - world_point).length
+        if distance < best_distance:
+            world_normal = evaluated.matrix_world.to_3x3().inverted().transposed() @ normal
+            if world_normal.length > RETOPO_STRIP_EPSILON:
+                best_distance = distance
+                best_normal = world_normal.normalized()
+    return best_normal
+
+
+
 
 
 def _retopo_project_point(context, screen_position, fallback_depth=None, snap_to_mesh=True, snap_distance=0.0):
@@ -882,6 +919,10 @@ def _retopo_strip_build_from_world_points(
     snap_to_mesh=True,
     snap_distance=0.0,
     view_direction=None,
+    world_half_width=None,
+    point_tilts=None,
+    point_radii=None,
+    point_twists=None,
 ):
     """Build a quad strip in 3D world space from world-space guide points."""
     if len(world_points) < 2:
@@ -889,29 +930,92 @@ def _retopo_strip_build_from_world_points(
 
     along_count = max(1, int(along_count))
     across_cuts = max(0, int(across_cuts))
-    samples = _resample_polyline([Vector(p) for p in world_points], along_count + 1)
+    pts_vec = [Vector(p) for p in world_points]
+    samples = _resample_polyline(pts_vec, along_count + 1)
     if not samples:
         return None
+
+    sample_tilts = [0.0] * len(samples)
+    sample_radii = [1.0] * len(samples)
+    if point_tilts and len(point_tilts) == len(pts_vec):
+        # Interpolate per-control-point tilt along the resampled centerline.
+        ctrl_dists = [0.0]
+        for i in range(1, len(pts_vec)):
+            ctrl_dists.append(ctrl_dists[-1] + (pts_vec[i] - pts_vec[i - 1]).length)
+        total_ctrl_len = ctrl_dists[-1]
+        if total_ctrl_len > EPSILON:
+            sample_dists = [0.0]
+            for i in range(1, len(samples)):
+                sample_dists.append(sample_dists[-1] + (samples[i] - samples[i - 1]).length)
+            total_sample_len = max(EPSILON, sample_dists[-1])
+            for s_idx, sd in enumerate(sample_dists):
+                target_d = (sd / total_sample_len) * total_ctrl_len
+                seg = 0
+                while seg < len(ctrl_dists) - 2 and ctrl_dists[seg + 1] < target_d:
+                    seg += 1
+                seg_len = ctrl_dists[seg + 1] - ctrl_dists[seg]
+                t = (target_d - ctrl_dists[seg]) / seg_len if seg_len > EPSILON else 0.0
+                t = max(0.0, min(1.0, t))
+                sample_tilts[s_idx] = point_tilts[seg] * (1.0 - t) + point_tilts[seg + 1] * t
+    if point_twists and len(point_twists) == len(pts_vec):
+        ctrl_dists = [0.0]
+        for i in range(1, len(pts_vec)):
+            ctrl_dists.append(ctrl_dists[-1] + (pts_vec[i] - pts_vec[i - 1]).length)
+        total_ctrl_len = ctrl_dists[-1]
+        if total_ctrl_len > EPSILON:
+            sample_dists = [0.0]
+            for i in range(1, len(samples)):
+                sample_dists.append(sample_dists[-1] + (samples[i] - samples[i - 1]).length)
+            total_sample_len = max(EPSILON, sample_dists[-1])
+            for s_idx, sd in enumerate(sample_dists):
+                target_d = (sd / total_sample_len) * total_ctrl_len
+                seg = 0
+                while seg < len(ctrl_dists) - 2 and ctrl_dists[seg + 1] < target_d:
+                    seg += 1
+                seg_len = ctrl_dists[seg + 1] - ctrl_dists[seg]
+                t = (target_d - ctrl_dists[seg]) / seg_len if seg_len > EPSILON else 0.0
+                t = max(0.0, min(1.0, t))
+                sample_tilts[s_idx] += point_twists[seg] * (1.0 - t) + point_twists[seg + 1] * t
+    if point_radii and len(point_radii) == len(pts_vec):
+        ctrl_dists = [0.0]
+        for i in range(1, len(pts_vec)):
+            ctrl_dists.append(ctrl_dists[-1] + (pts_vec[i] - pts_vec[i - 1]).length)
+        total_ctrl_len = ctrl_dists[-1]
+        if total_ctrl_len > EPSILON:
+            sample_dists = [0.0]
+            for i in range(1, len(samples)):
+                sample_dists.append(sample_dists[-1] + (samples[i] - samples[i - 1]).length)
+            total_sample_len = max(EPSILON, sample_dists[-1])
+            for s_idx, sd in enumerate(sample_dists):
+                target_d = (sd / total_sample_len) * total_ctrl_len
+                seg = 0
+                while seg < len(ctrl_dists) - 2 and ctrl_dists[seg + 1] < target_d:
+                    seg += 1
+                seg_len = ctrl_dists[seg + 1] - ctrl_dists[seg]
+                t = (target_d - ctrl_dists[seg]) / seg_len if seg_len > EPSILON else 0.0
+                t = max(0.0, min(1.0, t))
+                sample_radii[s_idx] = max(0.01, point_radii[seg] * (1.0 - t) + point_radii[seg + 1] * t)
 
     if view_direction is None or Vector(view_direction).length <= EPSILON:
         view_dir = Vector((0.0, 0.0, -1.0))
     else:
         view_dir = Vector(view_direction).normalized()
 
-    # Convert pixel radius to world-space half-width at the strip midpoint.
-    world_half_width = max(EPSILON, float(radius) * 0.002)
-    rv3d = getattr(context.space_data, "region_3d", None) if context.space_data else None
-    region = context.region
-    if rv3d is not None and region is not None:
-        mid = samples[len(samples) // 2]
-        sp = view3d_utils.location_3d_to_region_2d(region, rv3d, mid)
-        if sp is not None:
-            p0 = view3d_utils.region_2d_to_location_3d(region, rv3d, sp, mid)
-            p1 = view3d_utils.region_2d_to_location_3d(region, rv3d, Vector((sp.x + radius, sp.y)), mid)
-            if p0 is not None and p1 is not None:
-                dist = (p1 - p0).length
-                if dist > EPSILON:
-                    world_half_width = dist
+    if world_half_width is None or world_half_width <= EPSILON:
+        # Fallback if no stored world scale: convert pixel radius at midpoint.
+        world_half_width = max(EPSILON, float(radius) * 0.002)
+        rv3d = getattr(context.space_data, "region_3d", None) if context.space_data else None
+        region = context.region
+        if rv3d is not None and region is not None:
+            mid = samples[len(samples) // 2]
+            sp = view3d_utils.location_3d_to_region_2d(region, rv3d, mid)
+            if sp is not None:
+                p0 = view3d_utils.region_2d_to_location_3d(region, rv3d, sp, mid)
+                p1 = view3d_utils.region_2d_to_location_3d(region, rv3d, Vector((sp.x + radius, sp.y)), mid)
+                if p0 is not None and p1 is not None:
+                    dist = (p1 - p0).length
+                    if dist > EPSILON:
+                        world_half_width = dist
 
     across_segments = across_cuts + 1
     row_fractions = [
@@ -925,14 +1029,28 @@ def _retopo_strip_build_from_world_points(
         if tangent is None:
             return None
 
-        binormal = tangent.cross(view_dir)
+        frame_dir = view_dir
+        if snap_to_mesh:
+            surf_normal = _retopo_snap_normal_at_point(context, point)
+            if surf_normal is not None:
+                if surf_normal.dot(-view_dir) < 0.0:
+                    surf_normal = -surf_normal
+                frame_dir = -surf_normal
+
+        binormal = tangent.cross(frame_dir)
+        if binormal.length <= EPSILON:
+            binormal = tangent.cross(view_dir)
         if binormal.length <= EPSILON:
             fallback_up = Vector((1.0, 0.0, 0.0)) if abs(tangent.x) < 0.9 else Vector((0.0, 1.0, 0.0))
             binormal = tangent.cross(fallback_up)
         binormal.normalize()
+        tilt = sample_tilts[along_index]
+        if abs(tilt) > EPSILON:
+            binormal = (Quaternion(tangent, tilt) @ binormal).normalized()
 
+        local_half_width = world_half_width * (sample_radii[along_index] if along_index < len(sample_radii) else 1.0)
         for row_index, frac in enumerate(row_fractions):
-            world_pos = point + binormal * (world_half_width * frac)
+            world_pos = point + binormal * (local_half_width * frac)
             if snap_to_mesh:
                 world_pos = _retopo_snap_point_to_mesh(context, world_pos, snap_distance=snap_distance)
             world_rows[row_index].append(world_pos)
@@ -1115,20 +1233,55 @@ class HairMesh_OT_AddStrips(Operator):
             return {'CANCELLED'}
 
         settings = context.scene.retopo
-        self.screen_points = load_strip_state(settings)
+        use_initial_preview = getattr(self, "_initial_commit", False)
+        self._initial_commit = False
+        if not use_initial_preview or not getattr(self, "preview_vertices", None) or not getattr(self, "preview_faces", None):
+            self.preview_vertices = []
+            self.preview_faces = []
+            self.preview_screen_rows = []
+            self.preview_centerline = []
 
-        if len(self.screen_points) < 2:
-            self.report({'WARNING'}, "Draw a strip stroke")
-            return {'CANCELLED'}
+            world_pts = load_strip_guide_state(settings)
+            if world_pts and len(world_pts) >= 2:
+                view_dir = Vector(settings.guide_view_direction)
+                world_half_width = (
+                    settings.strip_world_per_px * self.radius
+                    if settings.strip_world_per_px > EPSILON
+                    else None
+                )
+                result = _retopo_strip_build_from_world_points(
+                    context,
+                    world_pts,
+                    self.radius,
+                    self.along_count,
+                    across_cuts=self.across_cuts,
+                    snap_to_mesh=self.snap_to_mesh,
+                    snap_distance=self.snap_distance,
+                    view_direction=view_dir,
+                    world_half_width=world_half_width,
+                )
+                if result is None:
+                    self.report({'WARNING'}, "Unable to generate a strip from the stroke")
+                    return {'CANCELLED'}
+                vertices, faces, _centerline_world = result
+                self.preview_vertices = vertices
+                self.preview_faces = faces
+                self.preview_centerline = world_pts
+            else:
+                self.screen_points = load_strip_state(settings)
+                if len(self.screen_points) < 2:
+                    self.report({'WARNING'}, "Draw a strip stroke")
+                    return {'CANCELLED'}
+                if not self._preview(context):
+                    self.report({'WARNING'}, "Unable to generate a strip from the stroke")
+                    return {'CANCELLED'}
 
-        self.preview_vertices = []
-        self.preview_faces = []
-        self.preview_screen_rows = []
-        self.preview_centerline = []
-
-        if not self._preview(context):
-            self.report({'WARNING'}, "Unable to generate a strip from the stroke")
-            return {'CANCELLED'}
+        # Redo/adjust: replace previously created shape instead of adding another.
+        # Only on redo/rebuild (not the initial modal commit) to avoid deleting older strips.
+        if not use_initial_preview:
+            obj_name, vert_indices = load_created_verts(settings)
+            if obj_name == mesh.name and (vert_indices or settings.created_shape_tag):
+                _delete_created_strip_verts(mesh, vert_indices, settings.created_shape_tag)
 
         ok, new_vertex_indices = _retopo_strip_commit(mesh, self.preview_vertices, self.preview_faces)
         if not ok:
@@ -1140,15 +1293,25 @@ class HairMesh_OT_AddStrips(Operator):
         settings.strip_across_cuts = self.across_cuts
         settings.snap_to_mesh = self.snap_to_mesh
         settings.snap_distance = self.snap_distance
-        rv3d = getattr(context.space_data, "region_3d", None) if context.space_data else None
-        if rv3d is not None:
-            settings.guide_view_direction = tuple((rv3d.view_rotation @ Vector((0.0, 0.0, -1.0))).normalized())
+        if settings.strip_world_per_px <= EPSILON:
+            columns = max(1, int(self.along_count)) + 1
+            if len(self.preview_vertices) >= columns * 2 and self.radius > EPSILON:
+                mid_col = columns // 2
+                p_left = Vector(self.preview_vertices[mid_col])
+                p_right = Vector(self.preview_vertices[len(self.preview_vertices) - columns + mid_col])
+                settings.strip_world_per_px = max(EPSILON, (0.5 * (p_right - p_left).length) / float(self.radius))
         guide_points = self.preview_centerline if self.preview_centerline else [Vector((0, 0, 0)), Vector((0, 0, 0))]
+        # Preserve per-point radius/twist when redoing with the same guide point count.
+        prev = load_strip_guide_data(settings)
+        prev_radii = [r for _p, r, _t in prev] if prev and len(prev) == len(guide_points) else None
+        prev_twists = [t for _p, _r, t in prev] if prev and len(prev) == len(guide_points) else None
         store_strip_guide_state(
             settings,
             guide_points,
             self.radius, self.along_count, self.across_cuts, self.snap_to_mesh, self.snap_distance,
             control_count=_compute_adaptive_control_points(guide_points),
+            point_radii=prev_radii,
+            point_twists=prev_twists,
         )
         store_created_shape(settings, mesh, new_vertex_indices)
 
@@ -1315,7 +1478,25 @@ class HairMesh_OT_AddStrips(Operator):
             if len(self.screen_points) >= 2 and self._preview(context):
                 settings = context.scene.retopo
                 store_strip_state(settings, self.screen_points)
+                rv3d = getattr(context.space_data, "region_3d", None) if context.space_data else None
+                if rv3d is not None:
+                    settings.guide_view_direction = tuple((rv3d.view_rotation @ Vector((0.0, 0.0, -1.0))).normalized())
+                columns = max(1, int(self.along_count)) + 1
+                if len(self.preview_vertices) >= columns * 2 and self.radius > EPSILON:
+                    mid_col = columns // 2
+                    p_left = Vector(self.preview_vertices[mid_col])
+                    p_right = Vector(self.preview_vertices[len(self.preview_vertices) - columns + mid_col])
+                    settings.strip_world_per_px = max(EPSILON, (0.5 * (p_right - p_left).length) / float(self.radius))
+                if self.preview_centerline:
+                    store_strip_guide_state(
+                        settings,
+                        self.preview_centerline,
+                        self.radius, self.along_count, self.across_cuts,
+                        self.snap_to_mesh, self.snap_distance,
+                        control_count=_compute_adaptive_control_points(self.preview_centerline),
+                    )
                 self._cleanup()
+                self._initial_commit = True
                 bpy.ops.ed.undo_push(message="Before Add Strips")
                 result = self.execute(context)
 
@@ -1539,6 +1720,14 @@ class HairMesh_OT_AddStroke(Operator):
         settings.snap_to_mesh = self.snap_to_mesh
         settings.snap_distance = self.snap_distance
 
+        # Redo/adjust: replace previously created shape instead of adding another.
+        # Only for redo/rebuild (operator was not run via modal creation path).
+        is_redo = not bool(getattr(self, "completed_strokes", []))
+        if is_redo:
+            obj_name, vert_indices = load_created_verts(settings)
+            if obj_name == mesh.name and (vert_indices or settings.created_shape_tag):
+                _delete_created_strip_verts(mesh, vert_indices, settings.created_shape_tag)
+
         ok, new_vertex_indices = commit_surface(context, mesh, patch)
         if not ok:
             self.report({'WARNING'}, "Generated surface is empty")
@@ -1737,6 +1926,10 @@ class RetopoSettings(PropertyGroup):
         name="Strip Radius", description="Half-width of Add Strips in screen pixels",
         default=RETOPO_STRIP_DEFAULT_RADIUS, min=2.0, max=200.0,
     )
+    strip_world_per_px: FloatProperty(
+        name="Strip World Scale", description="World units per pixel at strip creation time",
+        default=0.0, options={'HIDDEN'},
+    )
     strip_along_count: IntProperty(
         name="Strip Along", description="Number of quad segments along Add Strips",
         default=6, min=1, max=200,
@@ -1754,6 +1947,7 @@ class RetopoSettings(PropertyGroup):
         default=0.0, min=-10.0, max=10.0, step=0.1, subtype='DISTANCE',
     )
     strip_points: CollectionProperty(type=RetopoGuidePoint)
+    strip_guide_points: CollectionProperty(type=RetopoGuidePoint)
     guide_source: StringProperty(options={'HIDDEN'})
     guide_splines: CollectionProperty(type=RetopoGuideSplineState)
     guide_view_direction: FloatVectorProperty(
@@ -1827,12 +2021,27 @@ def _retopo_find_segment_under_mouse(context, world_points, mouse_x, mouse_y, ma
     return best
 
 
-def _retopo_draw_edit_points(context, world_points, active_index=-1):
+def _subdivide_longest_segment(points, target_count):
+    """Add points by subdividing the longest segments so the polyline shape stays identical."""
+    pts = [Vector(p) for p in points]
+    while len(pts) < target_count and len(pts) >= 2:
+        best_idx = 0
+        best_len = -1.0
+        for i in range(len(pts) - 1):
+            seg_len = (pts[i + 1] - pts[i]).length_squared
+            if seg_len > best_len:
+                best_len = seg_len
+                best_idx = i
+        mid = (pts[best_idx] + pts[best_idx + 1]) * 0.5
+        pts.insert(best_idx + 1, mid)
+    return pts
+
+
+def _retopo_draw_edit_points(context, world_points, active_index=-1, point_radii=None):
     region = context.region
     rv3d = context.space_data.region_3d
     if region is None or rv3d is None:
         return
-    # draw polyline
     positions = []
     for i in range(len(world_points) - 1):
         a = view3d_utils.location_3d_to_region_2d(region, rv3d, world_points[i])
@@ -1851,11 +2060,114 @@ def _retopo_draw_edit_points(context, world_points, active_index=-1):
         color = (1.0, 0.9, 0.2, 1.0) if i == active_index else (1.0, 0.45, 0.08, 1.0)
         draw_circle_2d((screen.x, screen.y), (0.05, 0.05, 0.05, 1.0), 10.0, segments=24)
         draw_circle_2d((screen.x, screen.y), color, 6.5, segments=24)
+        if point_radii and i < len(point_radii):
+            r = 10.0 + max(0.0, float(point_radii[i]) - 1.0) * 10.0
+            draw_circle_2d((screen.x, screen.y), (1.0, 0.6, 0.2, 0.25), r, segments=32)
     gpu.state.blend_set("NONE")
 
 
 def _draw_edit_shape(operator):
-    _retopo_draw_edit_points(bpy.context, operator.points, operator.active_index)
+    context = bpy.context
+    radii = getattr(operator, "point_radii", None)
+    _retopo_draw_edit_points(context, operator.points, operator.active_index, point_radii=radii)
+
+    mode = getattr(operator, "gizmo_mode", "OFF")
+    if mode == "OFF":
+        return
+    if operator.active_index < 0 or operator.active_index >= len(operator.points):
+        return
+
+    region = context.region
+    rv3d = context.space_data.region_3d
+    pivot = operator.points[operator.active_index]
+    center = view3d_utils.location_3d_to_region_2d(region, rv3d, pivot)
+    if center is None:
+        return
+
+    radius = 42.0
+    gpu.state.blend_set("ALPHA")
+
+    if mode == "RADIUS":
+        # Orange radius handle (Nomad-style per-point radius).
+        pr = 1.0
+        if radii and operator.active_index < len(radii):
+            pr = float(radii[operator.active_index])
+        handle_len = 28.0 + max(0.0, pr) * 18.0
+        hx, hy = center.x + handle_len, center.y
+        _retopo_draw_2d_lines([(center.x, center.y), (hx, hy)], (1.0, 0.55, 0.1, 0.95), width=2.0)
+        _retopo_draw_2d_lines([(hx, hy - 6), (hx, hy + 6)], (1.0, 0.55, 0.1, 0.95), width=2.0)
+        draw_circle_2d((hx, hy), (1.0, 0.55, 0.1, 1.0), 6.0, segments=20)
+        # faint preview ring
+        draw_circle_2d((center.x, center.y), (1.0, 0.55, 0.1, 0.25), max(8.0, handle_len), segments=48)
+
+    elif mode == "TWIST":
+        # Pink twist handle (Nomad-style per-point twist).
+        tw = 0.0
+        twists = getattr(operator, "point_twists", None)
+        if twists and operator.active_index < len(twists):
+            tw = float(twists[operator.active_index])
+        draw_circle_2d((center.x, center.y), (0.95, 0.35, 0.85, 0.9), radius, segments=64)
+        tip = (center.x + math.cos(tw) * radius, center.y + math.sin(tw) * radius)
+        _retopo_draw_2d_lines([(center.x, center.y), tip], (0.95, 0.35, 0.85, 1.0), width=2.5)
+        draw_circle_2d(tip, (0.95, 0.35, 0.85, 1.0), 6.0, segments=20)
+        _retopo_draw_2d_lines([(center.x - radius, center.y), (center.x + radius, center.y)], (0.95, 0.35, 0.85, 0.2), width=1.0)
+
+    gpu.state.blend_set("NONE")
+
+
+def _retopo_radius_handle_hit(context, world_point, mouse_x, mouse_y, point_radius=1.0):
+    region = context.region
+    rv3d = context.space_data.region_3d
+    center = view3d_utils.location_3d_to_region_2d(region, rv3d, world_point)
+    if center is None:
+        return False
+    handle_len = 28.0 + max(0.0, float(point_radius)) * 18.0
+    hx, hy = center.x + handle_len, center.y
+    return (Vector((mouse_x, mouse_y)) - Vector((hx, hy))).length <= 10.0
+
+
+def _retopo_twist_handle_hit(context, world_point, mouse_x, mouse_y, twist=0.0, radius=42.0):
+    region = context.region
+    rv3d = context.space_data.region_3d
+    center = view3d_utils.location_3d_to_region_2d(region, rv3d, world_point)
+    if center is None:
+        return False
+    tip = Vector((center.x + math.cos(twist) * radius, center.y + math.sin(twist) * radius))
+    return (Vector((mouse_x, mouse_y)) - tip).length <= 10.0
+
+
+def _insert_guide_point(context, points, mouse_x, mouse_y, threshold=12.0):
+    region = context.region
+    rv3d = context.space_data.region_3d
+    if region is None or rv3d is None or len(points) < 2:
+        return None
+    mouse = Vector((mouse_x, mouse_y))
+    best_index = None
+    best_distance = threshold
+    best_co = None
+    for i in range(len(points) - 1):
+        a = view3d_utils.location_3d_to_region_2d(region, rv3d, points[i])
+        b = view3d_utils.location_3d_to_region_2d(region, rv3d, points[i + 1])
+        if a is None or b is None:
+            continue
+        a2 = Vector((a.x, a.y))
+        b2 = Vector((b.x, b.y))
+        ab = b2 - a2
+        denom = ab.length_squared
+        if denom <= 1e-8:
+            t = 0.0
+            proj = a2
+        else:
+            t = max(0.0, min(1.0, (mouse - a2).dot(ab) / denom))
+            proj = a2 + ab * t
+        distance = (mouse - proj).length
+        if distance < best_distance:
+            best_distance = distance
+            best_index = i + 1
+            best_co = points[i].lerp(points[i + 1], t)
+    if best_index is None:
+        return None
+    return points[:best_index] + [best_co] + points[best_index:]
 
 
 def _delete_created_strip_verts(mesh, vert_indices, tag=0):
@@ -1920,11 +2232,18 @@ class HairMesh_OT_EditShape(Operator):
         description="Offset distance along the surface normal",
         default=0.0, min=-1.0, max=1.0,
     )
-    points_data: StringProperty(default="", options={'HIDDEN'})
+    points_data: CollectionProperty(type=RetopoGuidePoint, options={'HIDDEN'})
     source_mode: StringProperty(default="", options={'HIDDEN'})
 
     def _sync_points_data(self):
-        self.points_data = json.dumps([[float(p.x), float(p.y), float(p.z)] for p in self.points])
+        self.points_data.clear()
+        radii = getattr(self, "point_radii", None) or [1.0] * len(self.points)
+        twists = getattr(self, "point_twists", None) or [0.0] * len(self.points)
+        for i, p in enumerate(self.points):
+            item = self.points_data.add()
+            item.co = (p.x, p.y, p.z)
+            item.radius = float(radii[i]) if i < len(radii) else 1.0
+            item.twist = float(twists[i]) if i < len(twists) else 0.0
         self.source_mode = self.source
 
     @classmethod
@@ -1957,17 +2276,46 @@ class HairMesh_OT_EditShape(Operator):
     def _load_points(self, context):
         settings = context.scene.retopo
         source = settings.guide_source
+        radii = None
+        twists = None
         if source == "ADD_STRIP":
-            pts = load_strip_guide_state(settings)
+            data = load_strip_guide_data(settings)
+            if data:
+                pts = [p for p, _r, _t in data]
+                radii = [r for _p, r, _t in data]
+                twists = [t for _p, _r, t in data]
+            else:
+                pts = None
         else:
             guide = load_guide_state(settings)
-            pts = guide.splines[0].points if guide and guide.splines else None
+            if guide and guide.splines:
+                spline = guide.splines[0]
+                pts = [Vector(p) for p in spline.points]
+                radii = list(spline.radii) if getattr(spline, "radii", None) and len(spline.radii) == len(pts) else [1.0] * len(pts)
+                twists = list(spline.twists) if getattr(spline, "twists", None) and len(spline.twists) == len(pts) else [0.0] * len(pts)
+            else:
+                pts = None
         if not pts or len(pts) < 2:
-            return None, source
+            return None, None, None, source
         pts = [Vector(p) for p in pts]
+        if radii is None or len(radii) != len(pts):
+            radii = [1.0] * len(pts)
+        if twists is None or len(twists) != len(pts):
+            twists = [0.0] * len(pts)
         if len(pts) != self.control_points:
-            pts = _resample_world_points(pts, self.control_points)
-        return pts, ("ADD_STRIP" if source == "ADD_STRIP" else "ADD_STROKE")
+            # Resample positions and interpolate attrs by index proportion.
+            old_pts, old_radii, old_twists = pts, radii, twists
+            pts = _resample_world_points(old_pts, self.control_points)
+            radii = []
+            twists = []
+            for i in range(len(pts)):
+                t = i / max(1, len(pts) - 1)
+                src = t * (len(old_pts) - 1)
+                j = min(int(src), len(old_pts) - 2)
+                f = src - j
+                radii.append(old_radii[j] * (1 - f) + old_radii[j + 1] * f)
+                twists.append(old_twists[j] * (1 - f) + old_twists[j + 1] * f)
+        return pts, radii, twists, ("ADD_STRIP" if source == "ADD_STRIP" else "ADD_STROKE")
 
     def invoke(self, context, event):
         if not self.poll(context):
@@ -1991,17 +2339,23 @@ class HairMesh_OT_EditShape(Operator):
         self.across_cuts = settings.strip_across_cuts
         self.snap_to_mesh = settings.snap_to_mesh
         self.snap_distance = settings.snap_distance
-        pts, source = self._load_points(context)
+        pts, radii, twists, source = self._load_points(context)
         if not pts:
             self.report({'WARNING'}, "No strip/stroke guide to edit. Create a strip or stroke first")
             return {'CANCELLED'}
 
         self.points = [p.copy() for p in pts]
+        self.point_radii = list(radii) if radii else [1.0] * len(self.points)
+        self.point_twists = list(twists) if twists else [0.0] * len(self.points)
         self.undo_stack = []
         self.source = source
         self._sync_points_data()
         self.active_index = -1
         self.dragging = False
+        self.rotating = False
+        self.rotation_current_angle = None
+        self.gizmo_mode = "OFF"  # OFF, ROTATE, RADIUS, TWIST
+        self.handle_drag = None
         self.area = context.area
         self.region = context.region
         self.rv3d = context.space_data.region_3d
@@ -2022,25 +2376,40 @@ class HairMesh_OT_EditShape(Operator):
         settings.snap_to_mesh = self.snap_to_mesh
         settings.snap_distance = self.snap_distance
 
-        pts = None
+        pts = [Vector(item.co) for item in self.points_data] if len(self.points_data) >= 2 else None
+        radii = [float(item.radius) for item in self.points_data] if len(self.points_data) >= 2 else None
+        twists = [float(item.twist) for item in self.points_data] if len(self.points_data) >= 2 else None
         source = self.source_mode or ("ADD_STRIP" if settings.guide_source == "ADD_STRIP" else "ADD_STROKE")
-        if self.points_data:
-            try:
-                pts = [Vector(co) for co in json.loads(self.points_data)]
-            except (ValueError, TypeError):
-                pts = None
 
         if pts and len(pts) >= 2:
-            if len(pts) != self.control_points:
-                pts = _resample_world_points(pts, self.control_points)
+            if radii is None or len(radii) != len(pts):
+                radii = [1.0] * len(pts)
+            if twists is None or len(twists) != len(pts):
+                twists = [0.0] * len(pts)
+            if self.control_points != len(pts):
+                old_pts, old_radii, old_twists = pts, radii, twists
+                pts = _resample_world_points(old_pts, self.control_points)
+                radii = []
+                twists = []
+                for i in range(len(pts)):
+                    t = i / max(1, len(pts) - 1)
+                    src = t * (len(old_pts) - 1)
+                    j = min(int(src), len(old_pts) - 2)
+                    f = src - j
+                    radii.append(old_radii[j] * (1 - f) + old_radii[j + 1] * f)
+                    twists.append(old_twists[j] * (1 - f) + old_twists[j + 1] * f)
             self.points = pts
+            self.point_radii = radii
+            self.point_twists = twists
             self.source = source
             self._sync_points_data()
         else:
-            pts, source = self._load_points(context)
+            pts, radii, twists, source = self._load_points(context)
             if not pts:
                 return {'CANCELLED'}
             self.points = pts
+            self.point_radii = radii
+            self.point_twists = twists
             self.source = source
             self._sync_points_data()
 
@@ -2067,6 +2436,11 @@ class HairMesh_OT_EditShape(Operator):
                     else Vector((0.0, 0.0, -1.0))
                 )
 
+            stored_world_half_width = (
+                settings.strip_world_per_px * settings.strip_radius
+                if settings.strip_world_per_px > EPSILON
+                else None
+            )
             result = _retopo_strip_build_from_world_points(
                 context,
                 self.points,
@@ -2076,6 +2450,9 @@ class HairMesh_OT_EditShape(Operator):
                 snap_to_mesh=settings.snap_to_mesh,
                 snap_distance=settings.snap_distance,
                 view_direction=view_direction,
+                world_half_width=stored_world_half_width,
+                point_radii=getattr(self, "point_radii", None),
+                point_twists=getattr(self, "point_twists", None),
             )
             if result is None:
                 return False
@@ -2089,6 +2466,9 @@ class HairMesh_OT_EditShape(Operator):
                 settings.strip_radius, settings.strip_along_count, settings.strip_across_cuts,
                 settings.snap_to_mesh, settings.snap_distance,
                 control_count=len(self.points),
+                resample=False,
+                point_radii=getattr(self, "point_radii", None),
+                point_twists=getattr(self, "point_twists", None),
             )
             store_created_shape(settings, mesh, new_vert_indices)
             return True
@@ -2098,6 +2478,8 @@ class HairMesh_OT_EditShape(Operator):
                 return False
             spline_idx = min(getattr(self, "spline_index", 0), len(guide.splines) - 1)
             guide.splines[spline_idx].points = [p.copy() for p in self.points]
+            guide.splines[spline_idx].radii = list(getattr(self, "point_radii", [1.0] * len(self.points)))
+            guide.splines[spline_idx].twists = list(getattr(self, "point_twists", [0.0] * len(self.points)))
             store_guide_state(settings, guide)
             guide_analysis = analyze_guide(guide)
             along_count = max(0, settings.strip_along_count)
@@ -2111,7 +2493,10 @@ class HairMesh_OT_EditShape(Operator):
                     if rv3d is not None
                     else Vector((0.0, 0.0, -1.0))
                 )
-            patch = generate_surface(guide_analysis, surface_settings, single_stroke_width=0.1, view_direction=view_direction)
+            patch = generate_surface(
+                guide_analysis, surface_settings, single_stroke_width=0.1, view_direction=view_direction,
+                point_radii=getattr(self, "point_radii", None), point_twists=getattr(self, "point_twists", None),
+            )
             if patch is None:
                 return False
             if settings.snap_to_mesh:
@@ -2128,42 +2513,120 @@ class HairMesh_OT_EditShape(Operator):
             self._cleanup(context)
             return {'CANCELLED'}
 
-        if event.type in {'MIDDLEMOUSE'} or (event.type == 'LEFTMOUSE' and event.alt):
+        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} or (event.type == 'LEFTMOUSE' and event.alt):
             return {'PASS_THROUGH'}
 
         if event.type == 'Z' and event.value == 'PRESS' and event.ctrl and not event.shift:
             if getattr(self, "undo_stack", None):
-                self.points = self.undo_stack.pop()
+                state = self.undo_stack.pop()
+                if isinstance(state, tuple) and len(state) == 3:
+                    self.points, self.point_radii, self.point_twists = [p.copy() for p in state[0]], list(state[1]), list(state[2])
+                else:
+                    self.points = [p.copy() for p in state]
+                    self.point_radii = [1.0] * len(self.points)
+                    self.point_twists = [0.0] * len(self.points)
                 self.control_points = len(self.points)
                 self.active_index = -1
                 self.dragging = False
+                self.handle_drag = None
                 self._sync_points_data()
                 self._apply(context)
                 context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
-        if event.type in {'NUMPAD_PLUS', 'EQUAL', 'WHEELUPMOUSE'} and event.value == 'PRESS':
-            self.undo_stack.append([p.copy() for p in self.points])
+        if event.type in {'NUMPAD_PLUS', 'EQUAL'} and event.value == 'PRESS':
+            self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
+            old_pts = [p.copy() for p in self.points]
+            old_radii = list(getattr(self,'point_radii',[1.0]*len(old_pts)))
+            old_twists = list(getattr(self,'point_twists',[0.0]*len(old_pts)))
             self.control_points = min(32, self.control_points + 1)
-            self.points = _resample_world_points(self.points, self.control_points)
+            self.points = _subdivide_longest_segment(self.points, self.control_points)
+            # Reinterpolate attrs to match new point count/order.
+            new_radii, new_twists = [], []
+            for i in range(len(self.points)):
+                t = i / max(1, len(self.points) - 1)
+                src = t * (len(old_pts) - 1)
+                j = min(int(src), len(old_pts) - 2)
+                f = src - j
+                new_radii.append(old_radii[j] * (1 - f) + old_radii[j + 1] * f)
+                new_twists.append(old_twists[j] * (1 - f) + old_twists[j + 1] * f)
+            self.point_radii, self.point_twists = new_radii, new_twists
             self._sync_points_data()
+            self._apply(context)
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
-        if event.type in {'NUMPAD_MINUS', 'MINUS', 'WHEELDOWNMOUSE'} and event.value == 'PRESS':
-            self.undo_stack.append([p.copy() for p in self.points])
+        if event.type in {'NUMPAD_MINUS', 'MINUS'} and event.value == 'PRESS':
+            self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
+            old_pts = [p.copy() for p in self.points]
+            old_radii = list(getattr(self,'point_radii',[1.0]*len(old_pts)))
+            old_twists = list(getattr(self,'point_twists',[0.0]*len(old_pts)))
             self.control_points = max(2, self.control_points - 1)
             self.points = _resample_world_points(self.points, self.control_points)
+            new_radii, new_twists = [], []
+            for i in range(len(self.points)):
+                t = i / max(1, len(self.points) - 1)
+                src = t * (len(old_pts) - 1)
+                j = min(int(src), len(old_pts) - 2)
+                f = src - j
+                new_radii.append(old_radii[j] * (1 - f) + old_radii[j + 1] * f)
+                new_twists.append(old_twists[j] * (1 - f) + old_twists[j + 1] * f)
+            self.point_radii, self.point_twists = new_radii, new_twists
             self._sync_points_data()
+            self._apply(context)
             context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'R' and event.value == 'PRESS':
+            if self.active_index >= 0:
+                modes = ["OFF", "RADIUS", "TWIST"]
+                cur = getattr(self, "gizmo_mode", "OFF")
+                if cur not in modes:
+                    cur = "OFF"
+                self.gizmo_mode = modes[(modes.index(cur) + 1) % len(modes)]
+                self.report({'INFO'}, f"Gizmo: {self.gizmo_mode} (R cycles: Radius/Twist)")
+                context.area.tag_redraw()
+            else:
+                self.report({'INFO'}, "Select a point first, then press R for gizmo")
             return {'RUNNING_MODAL'}
 
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            mode = getattr(self, "gizmo_mode", "OFF")
+            if mode != "OFF" and self.active_index >= 0:
+                pivot = self.points[self.active_index]
+                if mode == "RADIUS":
+                    pr = self.point_radii[self.active_index] if self.active_index < len(self.point_radii) else 1.0
+                    if _retopo_radius_handle_hit(context, pivot, event.mouse_region_x, event.mouse_region_y, pr):
+                        self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
+                        self.handle_drag = "RADIUS"
+                        self.drag_start_mouse_x = event.mouse_region_x
+                        self.drag_start_radius = float(pr)
+                        return {'RUNNING_MODAL'}
+                elif mode == "TWIST":
+                    tw = self.point_twists[self.active_index] if self.active_index < len(self.point_twists) else 0.0
+                    if _retopo_twist_handle_hit(context, pivot, event.mouse_region_x, event.mouse_region_y, tw):
+                        self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
+                        self.handle_drag = "TWIST"
+                        self.rotation_pivot = pivot.copy()
+                        center = view3d_utils.location_3d_to_region_2d(
+                            context.region, context.space_data.region_3d, self.rotation_pivot,
+                        )
+                        self.twist_start_angle = math.atan2(
+                            event.mouse_region_y - center.y,
+                            event.mouse_region_x - center.x,
+                        ) if center is not None else 0.0
+                        self.twist_start_value = float(tw)
+                        return {'RUNNING_MODAL'}
+
             if event.ctrl and event.shift:
                 idx = _retopo_find_point_under_mouse(context, self.points, event.mouse_region_x, event.mouse_region_y)
                 if idx >= 0 and len(self.points) > 2:
-                    self.undo_stack.append([p.copy() for p in self.points])
+                    self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
                     del self.points[idx]
+                    if idx < len(getattr(self,'point_radii',[])):
+                        del self.point_radii[idx]
+                    if idx < len(getattr(self,'point_twists',[])):
+                        del self.point_twists[idx]
                     self.control_points = len(self.points)
                     self.active_index = -1
                     self._sync_points_data()
@@ -2173,9 +2636,35 @@ class HairMesh_OT_EditShape(Operator):
             if event.ctrl:
                 seg_idx = _retopo_find_segment_under_mouse(context, self.points, event.mouse_region_x, event.mouse_region_y)
                 if seg_idx >= 0 and len(self.points) < 32:
-                    self.undo_stack.append([p.copy() for p in self.points])
-                    mid = (self.points[seg_idx] + self.points[seg_idx + 1]) * 0.5
-                    self.points.insert(seg_idx + 1, mid)
+                    self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
+                    # Insert on the existing guide segment without changing its path.
+                    # Use screen-space interpolation so the new point lands under
+                    # the click and perspective doesn't kink the projected guide.
+                    region = context.region
+                    rv3d = context.space_data.region_3d
+                    a = view3d_utils.location_3d_to_region_2d(region, rv3d, self.points[seg_idx])
+                    b = view3d_utils.location_3d_to_region_2d(region, rv3d, self.points[seg_idx + 1])
+                    t = 0.5
+                    if a is not None and b is not None:
+                        ab = Vector((b.x - a.x, b.y - a.y))
+                        denom = ab.length_squared
+                        if denom > 1e-8:
+                            mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+                            t = max(0.0, min(1.0, (mouse - Vector((a.x, a.y))).dot(ab) / denom))
+                    new_point = self.points[seg_idx].lerp(self.points[seg_idx + 1], t)
+                    self.points.insert(seg_idx + 1, new_point)
+                    if len(getattr(self, 'point_radii', [])) == len(self.points) - 1:
+                        r0 = self.point_radii[seg_idx]; r1 = self.point_radii[seg_idx + 1]
+                        self.point_radii.insert(seg_idx + 1, r0 * (1 - t) + r1 * t)
+                    else:
+                        self.point_radii = (getattr(self,'point_radii',[]) or []) + [1.0]
+                        self.point_radii = (self.point_radii + [1.0] * len(self.points))[:len(self.points)]
+                    if len(getattr(self, 'point_twists', [])) == len(self.points) - 1:
+                        t0 = self.point_twists[seg_idx]; t1v = self.point_twists[seg_idx + 1]
+                        self.point_twists.insert(seg_idx + 1, t0 * (1 - t) + t1v * t)
+                    else:
+                        self.point_twists = (getattr(self,'point_twists',[]) or []) + [0.0]
+                        self.point_twists = (self.point_twists + [0.0] * len(self.points))[:len(self.points)]
                     self.control_points = len(self.points)
                     self.active_index = seg_idx + 1
                     self._sync_points_data()
@@ -2184,12 +2673,38 @@ class HairMesh_OT_EditShape(Operator):
                 return {'RUNNING_MODAL'}
             idx = _retopo_find_point_under_mouse(context, self.points, event.mouse_region_x, event.mouse_region_y)
             if idx >= 0:
-                self.undo_stack.append([p.copy() for p in self.points])
+                self.undo_stack.append(([p.copy() for p in self.points], list(getattr(self,'point_radii',[])), list(getattr(self,'point_twists',[]))))
                 self.active_index = idx
                 self.dragging = True
                 self.drag_start_co = self.points[idx].copy()
                 self.drag_start_mouse = Vector((event.mouse_region_x, event.mouse_region_y))
                 context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'} and getattr(self, "handle_drag", None) == "RADIUS":
+            idx_pt = self.active_index
+            if 0 <= idx_pt < len(getattr(self, "point_radii", [])):
+                delta = (event.mouse_region_x - self.drag_start_mouse_x) / 60.0
+                self.point_radii[idx_pt] = max(0.05, self.drag_start_radius + delta)
+                self._sync_points_data()
+                self._apply(context)
+                context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'} and getattr(self, "handle_drag", None) == "TWIST":
+            idx_pt = self.active_index
+            if 0 <= idx_pt < len(getattr(self, "point_twists", [])):
+                center = view3d_utils.location_3d_to_region_2d(
+                    context.region, context.space_data.region_3d, self.rotation_pivot,
+                )
+                if center is not None:
+                    current_angle = math.atan2(event.mouse_region_y - center.y, event.mouse_region_x - center.x)
+                    delta = current_angle - self.twist_start_angle
+                    self.point_twists[idx_pt] = self.twist_start_value + delta
+                    self.rotation_current_angle = current_angle
+                    self._sync_points_data()
+                    self._apply(context)
+                    context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'} and self.dragging and self.active_index >= 0:
@@ -2221,6 +2736,14 @@ class HairMesh_OT_EditShape(Operator):
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and getattr(self, "handle_drag", None):
+            self.rotating = False
+            self.handle_drag = None
+            self.rotation_current_angle = None
+            self._sync_points_data()
+            context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
         if event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
             self._sync_points_data()
             # Store edited points before applying so redo/execute has the right guide.
@@ -2229,13 +2752,14 @@ class HairMesh_OT_EditShape(Operator):
                 store_strip_guide_state(
                     settings, self.points, settings.strip_radius, settings.strip_along_count,
                     settings.strip_across_cuts, settings.snap_to_mesh, settings.snap_distance,
-                    control_count=self.control_points,
+                    control_count=self.control_points, resample=False,
                 )
             else:
                 guide = load_guide_state(settings) or RetopoGuide(source="ADD_STROKE")
                 if not guide.splines:
                     guide.splines.append(RetopoGuideSpline(points=[]))
-                guide.splines[0].points = [p.copy() for p in self.points]
+                spline_idx = min(getattr(self, "spline_index", 0), len(guide.splines) - 1)
+                guide.splines[spline_idx].points = [p.copy() for p in self.points]
                 store_guide_state(settings, guide)
             if not self._apply(context):
                 self.report({'WARNING'}, "Could not regenerate shape")
@@ -2251,13 +2775,14 @@ class HairMesh_OT_EditShape(Operator):
                 store_strip_guide_state(
                     settings, self.points, settings.strip_radius, settings.strip_along_count,
                     settings.strip_across_cuts, settings.snap_to_mesh, settings.snap_distance,
-                    control_count=self.control_points,
+                    control_count=self.control_points, resample=False,
                 )
             else:
                 guide = load_guide_state(settings) or RetopoGuide(source="ADD_STROKE")
                 if not guide.splines:
                     guide.splines.append(RetopoGuideSpline(points=[]))
-                guide.splines[0].points = [p.copy() for p in self.points]
+                spline_idx = min(getattr(self, "spline_index", 0), len(guide.splines) - 1)
+                guide.splines[spline_idx].points = [p.copy() for p in self.points]
                 store_guide_state(settings, guide)
             self._cleanup(context)
             return {'FINISHED'}
